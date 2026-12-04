@@ -4,7 +4,7 @@ from time import sleep
 INTERVAL_SECONDS = int(os.getenv("INTERVAL_SECONDS", "300"))
 RETRY_INTERVAL_SECONDS = int(os.getenv("RETRY_INTERVAL_SECONDS", "1"))
 
-ROUTER_IP = os.getenv("ROUTER_IP", "192.168.8.1")
+ROUTER_IP = os.environ["ROUTER_IP"]
 ROUTER_URL = os.getenv("ROUTER_URL", f"http://{ROUTER_IP}")
 ROUTER_USERNAME = os.getenv("ROUTER_USERNAME", "admin")
 ROUTER_PASSWORD = os.getenv("ROUTER_PASSWORD", "admin")
