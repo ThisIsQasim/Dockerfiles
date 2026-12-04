@@ -298,6 +298,30 @@ def ensure_snat_and_routes():
             logging.info("Re-applied missing route to %s via %s", subnet, iface)
 
 
+# Additional UDP ports to open for inbound traffic, beyond the device's own
+# default allowlist (5060, 4000-4012). The device's native voip stack keeps
+# sockets permanently bound locally on 10.66.17.54 to every one of its own
+# default ports regardless of registration state, which caused real SNAT
+# port-remap corruption for an external client sharing that identity (see
+# the project notes) -- ports here were confirmed free of any such binding
+# via /proc/net/udp before being added, not guessed.
+EXTRA_INBOUND_UDP_PORTS = [
+    p.strip() for p in os.getenv("EXTRA_INBOUND_UDP_PORTS", "5061").split(",") if p.strip()
+]
+
+
+def ensure_extra_fwports():
+    if not TELNET_USERNAME or not TELNET_PASSWORD:
+        logging.debug("TELNET_USERNAME/TELNET_PASSWORD not set, skipping fwports check")
+        return
+
+    rules = telnet_run("iptables -L fwports -n")
+    for port in EXTRA_INBOUND_UDP_PORTS:
+        if f"udp dpt:{port}" not in rules:
+            telnet_run(f"iptables -A fwports -p udp -m udp --dport {port} -j ACCEPT")
+            logging.info("Re-applied missing fwports rule for UDP port %s", port)
+
+
 if __name__ == "__main__":
     s = None
     while True:
@@ -324,5 +348,10 @@ if __name__ == "__main__":
             ensure_snat_and_routes()
         except (socket.error, socket.timeout) as e:
             logging.info("Telnet SNAT/route check failed: %s", e)
+
+        try:
+            ensure_extra_fwports()
+        except (socket.error, socket.timeout) as e:
+            logging.info("Telnet fwports check failed: %s", e)
 
         sleep(interval)
