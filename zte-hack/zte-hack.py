@@ -298,19 +298,20 @@ def ensure_snat_and_routes():
             logging.info("Re-applied missing route to %s via %s", subnet, iface)
 
 
-# Additional UDP ports to open for inbound traffic, beyond the device's own
-# default allowlist (5060, 4000-4012). Two separate problems pushed this:
-# the device's native voip stack keeps sockets permanently bound locally on
-# 10.66.17.54 to most of its own default ports regardless of registration
-# state; and separately, a second destination reusing the same local source
-# port (e.g. RTP to a new call's media gateway) triggers real SNAT
-# port-remap corruption on this firmware even on a port with no such local
-# binding -- so a single fixed RTP port isn't enough, a rotation pool is
-# needed. Ports here were confirmed free of any local binding via
-# /proc/net/udp before being added, not guessed.
+# Additional UDP ports/ranges to open for inbound traffic, beyond the
+# device's own default allowlist (5060, 4000-4012). Two separate problems
+# pushed this: the device's native voip stack keeps sockets permanently
+# bound locally on 10.66.17.54 to most of its own default ports regardless
+# of registration state; and separately, a second destination reusing the
+# same local source port (e.g. RTP to a new call's media gateway) triggers
+# real SNAT port-remap corruption on this firmware even on a port with no
+# such local binding -- so a single fixed RTP port isn't enough, a rotation
+# pool is needed. Confirmed free of any local binding via /proc/net/udp
+# before being added, not guessed: 5061 (SIP, moved off the native range)
+# and 4012-5035 (1024 ports for RTP to rotate across).
 EXTRA_INBOUND_UDP_PORTS = [
     p.strip() for p in
-    os.getenv("EXTRA_INBOUND_UDP_PORTS", "5061,4013,4015,4050").split(",")
+    os.getenv("EXTRA_INBOUND_UDP_PORTS", "5061,4012-5035").split(",")
     if p.strip()
 ]
 
@@ -321,10 +322,17 @@ def ensure_extra_fwports():
         return
 
     rules = telnet_run("iptables -L fwports -n")
-    for port in EXTRA_INBOUND_UDP_PORTS:
-        if f"udp dpt:{port}" not in rules:
-            telnet_run(f"iptables -A fwports -p udp -m udp --dport {port} -j ACCEPT")
-            logging.info("Re-applied missing fwports rule for UDP port %s", port)
+    for entry in EXTRA_INBOUND_UDP_PORTS:
+        if "-" in entry:
+            start, end = entry.split("-", 1)
+            present = f"udp dpts:{start}:{end}" in rules
+            rule = f"iptables -A fwports -p udp -m udp --dport {start}:{end} -j ACCEPT"
+        else:
+            present = f"udp dpt:{entry}" in rules
+            rule = f"iptables -A fwports -p udp -m udp --dport {entry} -j ACCEPT"
+        if not present:
+            telnet_run(rule)
+            logging.info("Re-applied missing fwports rule for UDP %s", entry)
 
 
 if __name__ == "__main__":
