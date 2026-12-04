@@ -299,14 +299,19 @@ def ensure_snat_and_routes():
 
 
 # Additional UDP ports to open for inbound traffic, beyond the device's own
-# default allowlist (5060, 4000-4012). The device's native voip stack keeps
-# sockets permanently bound locally on 10.66.17.54 to every one of its own
-# default ports regardless of registration state, which caused real SNAT
-# port-remap corruption for an external client sharing that identity (see
-# the project notes) -- ports here were confirmed free of any such binding
-# via /proc/net/udp before being added, not guessed.
+# default allowlist (5060, 4000-4012). Two separate problems pushed this:
+# the device's native voip stack keeps sockets permanently bound locally on
+# 10.66.17.54 to most of its own default ports regardless of registration
+# state; and separately, a second destination reusing the same local source
+# port (e.g. RTP to a new call's media gateway) triggers real SNAT
+# port-remap corruption on this firmware even on a port with no such local
+# binding -- so a single fixed RTP port isn't enough, a rotation pool is
+# needed. Ports here were confirmed free of any local binding via
+# /proc/net/udp before being added, not guessed.
 EXTRA_INBOUND_UDP_PORTS = [
-    p.strip() for p in os.getenv("EXTRA_INBOUND_UDP_PORTS", "5061").split(",") if p.strip()
+    p.strip() for p in
+    os.getenv("EXTRA_INBOUND_UDP_PORTS", "5061,4013,4015,4050").split(",")
+    if p.strip()
 ]
 
 
