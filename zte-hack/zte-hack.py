@@ -1,4 +1,4 @@
-import html, logging, os, re, requests
+import html, logging, os, re, requests, socket, time
 from time import sleep
 
 INTERVAL_SECONDS = int(os.getenv("INTERVAL_SECONDS", "300"))
@@ -8,6 +8,10 @@ ROUTER_IP = os.getenv("ROUTER_IP", "192.168.8.1")
 ROUTER_URL = os.getenv("ROUTER_URL", f"http://{ROUTER_IP}")
 ROUTER_USERNAME = os.getenv("ROUTER_USERNAME", "admin")
 ROUTER_PASSWORD = os.getenv("ROUTER_PASSWORD", "admin")
+
+TELNET_USERNAME = os.getenv("TELNET_USERNAME")
+TELNET_PASSWORD = os.getenv("TELNET_PASSWORD")
+TELNET_PORT = int(os.getenv("TELNET_PORT", "23"))
 
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 
@@ -91,6 +95,209 @@ def delete_wan(s):
     return response
 
 
+def disable_sip_line(s):
+    """Clear the native device's own SIP registration credentials so it
+    never dials in to the carrier itself, while leaving the underlying
+    voice VLAN WAN connection (omci_ipv4_static_2 / nbif1) untouched -- an
+    external client handles registration instead. Re-applying empty
+    credentials when they're already empty is a no-op, so this runs every
+    cycle rather than checking current state first."""
+    params = {
+        "pid": "1002",
+        "nextpage": "app_sipline_t.gch",
+    }
+    response = s.get(f"{ROUTER_URL}/getpage.gch", params=params)
+
+    if "logout_redirect" in response.text:
+        raise SessionLoggedOut
+
+    session_token = re.search('session_token.*"([0-9][0-9]*?)"', response.text).group(1)
+    data = {
+        "IF_ACTION": "apply",
+        "IF_INDEX": "0",
+        "AuthUserName": "",
+        "AuthPassword": "",
+        "DigestUserName": "",
+        "_SESSION_TOKEN": session_token,
+    }
+    response = s.post(
+        f"{ROUTER_URL}/getpage.gch",
+        params=params,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        data=data,
+    )
+    logging.debug("Cleared native SIP line credentials")
+    return response
+
+
+# --- Telnet-based SNAT/route health check -----------------------------
+# The SIP voice path needs a SNAT rule (so packets leaving on the voice
+# VLAN carry the device's own voice-interface address) and static routes
+# to the carrier's SIP proxies via that same interface. Neither survives
+# a router reboot/crash, so this gets re-checked and re-applied on every
+# loop iteration rather than relying on it staying in place.
+
+IAC, DONT, DO, WONT, WILL, SB, SE = 255, 254, 253, 252, 251, 250, 240
+PROMPT = b"/ # "
+LOGIN_PROMPT = b"Login:"
+PASSWORD_PROMPT = b"Password:"
+
+
+def _strip_iac(sock, data):
+    out = bytearray()
+    i = 0
+    while i < len(data):
+        b = data[i]
+        if b == IAC and i + 1 < len(data):
+            cmd = data[i + 1]
+            if cmd in (DO, WILL) and i + 2 < len(data):
+                opt = data[i + 2]
+                sock.sendall(bytes([IAC, WONT if cmd == DO else DONT, opt]))
+                i += 3
+                continue
+            elif cmd == SB:
+                end = data.find(bytes([IAC, SE]), i)
+                i = (end + 2) if end != -1 else len(data)
+                continue
+            else:
+                i += 2
+                continue
+        out.append(b)
+        i += 1
+    return bytes(out)
+
+
+def _read_until(sock, marker, timeout):
+    buf = b""
+    deadline = time.time() + timeout
+    while marker not in buf and time.time() < deadline:
+        sock.settimeout(max(0.2, deadline - time.time()))
+        try:
+            chunk = sock.recv(4096)
+        except socket.timeout:
+            break
+        if not chunk:
+            break
+        buf += _strip_iac(sock, chunk)
+    return buf
+
+
+def telnet_run(command, timeout=10):
+    s = socket.create_connection((ROUTER_IP, TELNET_PORT), timeout=timeout)
+    try:
+        _read_until(s, LOGIN_PROMPT, timeout)
+        s.sendall(TELNET_USERNAME.encode() + b"\n")
+        _read_until(s, PASSWORD_PROMPT, timeout)
+        s.sendall(TELNET_PASSWORD.encode() + b"\n")
+        _read_until(s, PROMPT, timeout)
+        s.sendall(command.encode() + b"\n")
+        out = _read_until(s, PROMPT, timeout)
+        try:
+            s.sendall(b"exit\n")
+        except OSError:
+            pass
+    finally:
+        s.close()
+    text = out.decode(errors="replace")
+    text = text.split("\n", 1)[-1] if "\n" in text else text
+    if text.endswith(PROMPT.decode()):
+        text = text[: -len(PROMPT.decode())]
+    return text
+
+
+def _ip_to_int(ip):
+    a, b, c, d = (int(x) for x in ip.split("."))
+    return (a << 24) | (b << 16) | (c << 8) | d
+
+
+def _int_to_ip(n):
+    return f"{(n >> 24) & 255}.{(n >> 16) & 255}.{(n >> 8) & 255}.{n & 255}"
+
+
+def get_voice_mac():
+    """Identify the voice connection in the WANC table by its service tag
+    (StrServList containing "VoIP"), independent of any interface name or
+    IP, and return its MAC address."""
+    wanc = telnet_run("sendcmd 1 DB p WANC")
+    for row in re.findall(r"<Row.*?</Row>", wanc, re.S):
+        servlist = re.search(r'name="StrServList" val="([^"]*)"', row)
+        mac = re.search(r'name="WorkIFMac" val="([^"]*)"', row)
+        if servlist and mac and "VoIP" in servlist.group(1):
+            return mac.group(1)
+    return None
+
+
+def detect_voice_network():
+    """The voice VLAN interface is seen numbered nbif1 or nbif2, and its IP
+    can change too, so find it by matching the MAC address of the WANC
+    table's VoIP-tagged connection against ifconfig, then read whatever
+    name/IP/mask it currently has -- nothing here is a fixed assumption.
+    Returns (iface, source_ip, gateway) where the gateway is the subnet's
+    first host address, derived from the interface's own mask."""
+    voice_mac = get_voice_mac()
+    if voice_mac is None:
+        return None, None, None
+
+    ifconfig = telnet_run("ifconfig")
+    current_iface = None
+    current_mac_matches = False
+    for line in ifconfig.splitlines():
+        if line and not line[0].isspace():
+            current_iface = line.split()[0]
+            hw = re.search(r"HWaddr\s+(\S+)", line)
+            current_mac_matches = bool(hw) and hw.group(1).lower() == voice_mac.lower()
+            continue
+        m = re.search(r"inet addr:(\S+)\s+Bcast:\S+\s+Mask:(\S+)", line)
+        if m and current_iface and current_mac_matches:
+            source_ip, netmask = m.groups()
+            mask = _ip_to_int(netmask)
+            network = _ip_to_int(source_ip) & mask
+            gateway = _int_to_ip(network | 1)
+            return current_iface, source_ip, gateway
+    return None, None, None
+
+
+def get_sip_proxy_ips():
+    """Read the SIP outbound proxy addresses from the device's own VoIP
+    config (as pushed by the ISP's provisioning), instead of hardcoding
+    them, since the carrier can reassign these."""
+    server_table = telnet_run("sendcmd 1 DB p VoIPSIPServer")
+    return re.findall(r'name="ProxyServer\d+" val="([^"]+)"', server_table)
+
+
+def ensure_snat_and_routes():
+    if not TELNET_USERNAME or not TELNET_PASSWORD:
+        logging.debug("TELNET_USERNAME/TELNET_PASSWORD not set, skipping SNAT/route check")
+        return
+
+    iface, source_ip, gateway = detect_voice_network()
+    if iface is None:
+        logging.info("Could not identify the voice VLAN interface (no WANC VoIP row or no matching MAC in ifconfig), skipping SNAT/route check")
+        return
+
+    proxy_ips = get_sip_proxy_ips()
+    if not proxy_ips:
+        logging.info("Could not read SIP proxy IPs from VoIPSIPServer, skipping route check")
+        return
+
+    snat_rules = telnet_run("iptables -t nat -S snat")
+    if f"-o {iface} -j SNAT --to-source {source_ip}" not in snat_rules:
+        telnet_run(f"iptables -t nat -A snat -o {iface} -j SNAT --to-source {source_ip}")
+        logging.info("Re-applied missing SNAT rule for %s", iface)
+
+    # Route the proxies' whole /24s, not just their exact addresses: the
+    # carrier's RTP media gateway uses a different, dynamically-assigned IP
+    # per call within the same subnet (confirmed: .170, .172 and .173 seen
+    # across calls to the same proxy), so a /32 per proxy IP isn't enough
+    # for audio to route back once a call connects.
+    routes = telnet_run("ip route")
+    subnets = {f"{'.'.join(proxy_ip.split('.')[:3])}.0/24" for proxy_ip in proxy_ips}
+    for subnet in subnets:
+        if f"{subnet} via {gateway} dev {iface}" not in routes:
+            telnet_run(f"ip route add {subnet} via {gateway} dev {iface}")
+            logging.info("Re-applied missing route to %s via %s", subnet, iface)
+
+
 if __name__ == "__main__":
     s = None
     while True:
@@ -102,6 +309,7 @@ if __name__ == "__main__":
                 delete_wan(s)
             else:
                 logging.debug("omci_ipv4_pppoe_1 WAN interface not found. Nothing to delete")
+            disable_sip_line(s)
         except SessionLoggedOut:
             logging.info("Session logged out. Logging in again next iteration")
             s.close()
@@ -111,5 +319,10 @@ if __name__ == "__main__":
             logging.info("CPE is unreachable. Trying again")
             s = None
             interval = RETRY_INTERVAL_SECONDS
+
+        try:
+            ensure_snat_and_routes()
+        except (socket.error, socket.timeout) as e:
+            logging.info("Telnet SNAT/route check failed: %s", e)
 
         sleep(interval)
