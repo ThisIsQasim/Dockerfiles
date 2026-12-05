@@ -19,6 +19,12 @@ RTP_SNAT_PORT = os.getenv("RTP_SNAT_PORT", "4012")
 
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 
+# requests has no default timeout, so a slow/unresponsive web server (seen
+# during session contention with another client) hangs the whole loop
+# forever on one call -- never reaching the telnet-based healing below,
+# and never erroring out or restarting either, just sitting stuck.
+HTTP_TIMEOUT = int(os.getenv("HTTP_TIMEOUT", "10"))
+
 logging.basicConfig(level=LOG_LEVEL)
 
 
@@ -29,7 +35,7 @@ class SessionLoggedOut(Exception):
 def login():
     s = requests.Session()
 
-    response = s.get(ROUTER_URL)
+    response = s.get(ROUTER_URL, timeout=HTTP_TIMEOUT)
     login_token = re.search('Frm_Logintoken.*"([0-9][0-9]*?)"', response.text).group(1)
 
     data = {
@@ -45,8 +51,9 @@ def login():
         allow_redirects=False,
         headers={"Content-Type": "application/x-www-form-urlencoded"},
         data=data,
+        timeout=HTTP_TIMEOUT,
     )
-    s.get(f"{ROUTER_URL}/start.ghtml")
+    s.get(f"{ROUTER_URL}/start.ghtml", timeout=HTTP_TIMEOUT)
 
     return s
 
@@ -56,7 +63,7 @@ def check_wan(s):
         "pid": "1002",
         "nextpage": "IPv46_status_wan2_if_t.gch",
     }
-    response = s.get(f"{ROUTER_URL}/getpage.gch", params=params)
+    response = s.get(f"{ROUTER_URL}/getpage.gch", params=params, timeout=HTTP_TIMEOUT)
 
     if "logout_redirect" in response.text:
         raise SessionLoggedOut
@@ -69,7 +76,7 @@ def delete_wan(s):
         "pid": "1002",
         "nextpage": "IPv46_net_wan2_conf_t.gch",
     }
-    response = s.post(f"{ROUTER_URL}/getpage.gch", params=params)
+    response = s.post(f"{ROUTER_URL}/getpage.gch", params=params, timeout=HTTP_TIMEOUT)
     session_token = re.search('session_token.*"([0-9][0-9]*?)"', response.text).group(1)
 
     data = {
@@ -94,6 +101,7 @@ def delete_wan(s):
         params=params,
         headers={"Content-Type": "application/x-www-form-urlencoded"},
         data=data,
+        timeout=HTTP_TIMEOUT,
     )
     logging.info("Deleted omci_ipv4_pppoe_1 WAN interface")
     return response
@@ -110,7 +118,7 @@ def disable_sip_line(s):
         "pid": "1002",
         "nextpage": "app_sipline_t.gch",
     }
-    response = s.get(f"{ROUTER_URL}/getpage.gch", params=params)
+    response = s.get(f"{ROUTER_URL}/getpage.gch", params=params, timeout=HTTP_TIMEOUT)
 
     if "logout_redirect" in response.text:
         raise SessionLoggedOut
@@ -129,6 +137,7 @@ def disable_sip_line(s):
         params=params,
         headers={"Content-Type": "application/x-www-form-urlencoded"},
         data=data,
+        timeout=HTTP_TIMEOUT,
     )
     logging.debug("Cleared native SIP line credentials")
     return response
