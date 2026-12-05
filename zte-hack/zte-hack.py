@@ -13,6 +13,10 @@ TELNET_USERNAME = os.getenv("TELNET_USERNAME")
 TELNET_PASSWORD = os.getenv("TELNET_PASSWORD")
 TELNET_PORT = int(os.getenv("TELNET_PORT", "23"))
 
+# The phone client's fixed RTP port, matched for a targeted SNAT rule
+# (see ensure_snat_and_routes). Empty/unset skips adding it.
+RTP_SNAT_PORT = os.getenv("RTP_SNAT_PORT", "4012")
+
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 
 logging.basicConfig(level=LOG_LEVEL)
@@ -281,6 +285,24 @@ def ensure_snat_and_routes():
         return
 
     snat_rules = telnet_run("iptables -t nat -S snat")
+
+    # A targeted, single-port SNAT rule for the phone client's RTP port,
+    # inserted ahead of the blanket rule. The blanket rule's default
+    # "preserve the source port or fall back to something" behavior
+    # corrupted the external port on calls to a new destination (observed
+    # falling back to a fixed 1024, or an off-by-one when a port range was
+    # used instead) -- a direct 1:1 single-port mapping has tested clean
+    # repeatedly where the blanket rule and a ranged rule both didn't.
+    if RTP_SNAT_PORT:
+        targeted = f"-o {iface} -p udp -m udp --sport {RTP_SNAT_PORT} -j SNAT --to-source {source_ip}:{RTP_SNAT_PORT}"
+        if targeted not in snat_rules:
+            telnet_run(
+                f"iptables -t nat -I snat 1 -p udp --sport {RTP_SNAT_PORT} -o {iface} "
+                f"-j SNAT --to-source {source_ip}:{RTP_SNAT_PORT}"
+            )
+            logging.info("Re-applied missing targeted SNAT rule for RTP port %s", RTP_SNAT_PORT)
+            snat_rules = telnet_run("iptables -t nat -S snat")
+
     if f"-o {iface} -j SNAT --to-source {source_ip}" not in snat_rules:
         telnet_run(f"iptables -t nat -A snat -o {iface} -j SNAT --to-source {source_ip}")
         logging.info("Re-applied missing SNAT rule for %s", iface)
