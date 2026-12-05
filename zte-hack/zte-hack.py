@@ -17,10 +17,17 @@ TELNET_PORT = int(os.getenv("TELNET_PORT", "23"))
 # (see ensure_snat_and_routes). Empty/unset skips adding it.
 RTP_SNAT_PORT = os.getenv("RTP_SNAT_PORT", "4012")
 
-# The phone client's LAN address, for a matching DNAT rule that undoes the
-# SNAT above for inbound RTP (see ensure_snat_and_routes). Empty/unset skips
-# adding it.
+# The phone client's LAN address, for matching DNAT rules that undo the
+# SNAT above for inbound RTP and SIP (see ensure_snat_and_routes). Empty/
+# unset skips adding them.
 RTP_DNAT_IP = os.getenv("RTP_DNAT_IP", "")
+
+# The phone client's SIP port. Incoming calls were found to depend on a
+# conntrack entry left over from the client's last REGISTER happening to
+# still be alive -- fragile by timing, not guaranteed -- so this gets the
+# same explicit DNAT treatment as RTP_SNAT_PORT above, rather than relying
+# on REGISTER traffic to keep a return path open by luck.
+SIP_DNAT_PORT = os.getenv("SIP_DNAT_PORT", "5061")
 
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 
@@ -319,21 +326,29 @@ def ensure_snat_and_routes():
 
     # The SNAT rule above only rewrites the source on the way out. source_ip
     # (e.g. 10.66.17.54) is nbif1's own address on this firmware, not just a
-    # virtual NAT alias -- so without a matching DNAT, inbound RTP addressed
-    # to it is delivered locally (nothing's listening on RTP_SNAT_PORT there)
-    # instead of being forwarded to the phone client, and the kernel answers
-    # it with ICMP port-unreachable. Confirmed by packet capture: carrier
-    # sent ~180 real RTP packets over a minute-long call and none reached
-    # the client, while the client's own 752 outbound packets sent cleanly.
-    if RTP_SNAT_PORT and RTP_DNAT_IP:
+    # virtual NAT alias -- so without a matching DNAT, inbound traffic
+    # addressed to it is delivered locally (nothing's listening on these
+    # ports there) instead of being forwarded to the phone client, and the
+    # kernel answers it with ICMP port-unreachable. Confirmed by packet
+    # capture for both: RTP (carrier sent ~180 real RTP packets over a
+    # minute-long call and none reached the client, while the client's own
+    # 752 outbound packets sent cleanly) and SIP (an incoming call's INVITE
+    # got ICMP-bounced on port 5061 every retransmission -- it had been
+    # working only by luck, riding a conntrack entry left over from the
+    # client's last REGISTER happening to still be alive).
+    if RTP_DNAT_IP:
         dnat_rules = telnet_run("iptables -t nat -S PREROUTING")
-        dnat_target = (
-            f"-i {iface} -p udp -m udp --dport {RTP_SNAT_PORT} "
-            f"-j DNAT --to-destination {RTP_DNAT_IP}:{RTP_SNAT_PORT}"
-        )
-        if dnat_target not in dnat_rules:
-            telnet_run(f"iptables -t nat -I PREROUTING 1 {dnat_target}")
-            logging.info("Re-applied missing DNAT rule for RTP port %s to %s", RTP_SNAT_PORT, RTP_DNAT_IP)
+        for port in (RTP_SNAT_PORT, SIP_DNAT_PORT):
+            if not port:
+                continue
+            dnat_target = (
+                f"-i {iface} -p udp -m udp --dport {port} "
+                f"-j DNAT --to-destination {RTP_DNAT_IP}:{port}"
+            )
+            if dnat_target not in dnat_rules:
+                telnet_run(f"iptables -t nat -I PREROUTING 1 {dnat_target}")
+                logging.info("Re-applied missing DNAT rule for port %s to %s", port, RTP_DNAT_IP)
+                dnat_rules = telnet_run("iptables -t nat -S PREROUTING")
 
     if f"-o {iface} -j SNAT --to-source {source_ip}" not in snat_rules:
         telnet_run(f"iptables -t nat -A snat -o {iface} -j SNAT --to-source {source_ip}")
