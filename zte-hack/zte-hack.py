@@ -444,11 +444,8 @@ if __name__ == "__main__":
     while True:
         interval = INTERVAL_SECONDS
         try:
-            reconnecting = s is None
             if s is None:
                 s = login()
-                if reconnecting:
-                    heal_requested.set()
             if check_wan(s):
                 delete_wan(s)
                 heal_requested.set()
@@ -457,12 +454,20 @@ if __name__ == "__main__":
             if heal_requested.is_set():
                 disable_sip_line(s)
         except SessionLoggedOut:
+            # The web session has its own timeout and expires on its own
+            # between polls regardless of whether anything's actually
+            # wrong, so logging back in here is routine, not a signal
+            # that healing is needed.
             logging.info("Session logged out. Logging in again next iteration")
             s.close()
             s = None
             interval = RETRY_INTERVAL_SECONDS
         except requests.exceptions.RequestException:
+            # Unlike SessionLoggedOut above, this means the CPE itself was
+            # unreachable (not just a logged-out session) -- a real sign
+            # it may have rebooted/crashed, so heal once it's back.
             logging.info("CPE is unreachable. Trying again")
+            heal_requested.set()
             s = None
             interval = RETRY_INTERVAL_SECONDS
 
