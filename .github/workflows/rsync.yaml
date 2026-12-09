@@ -3,7 +3,7 @@ name: Docker Image CI - rsync
 on:
   push:
     branches: [ "main" ]
-    tags: ["v*", "rsync-*"]
+    tags: ["rsync-*"]
     paths: [ "rsync/**", ".github/workflows/rsync.yaml", ".github/workflows/build-and-push.yaml" ]
   pull_request:
     branches: [ "main" ]

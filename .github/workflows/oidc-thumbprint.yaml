@@ -3,7 +3,7 @@ name: Docker Image CI - OIDC Thumprint
 on:
   push:
     branches: [ "main" ]
-    tags: ["v*", "oidc-thumbprint-*"]
+    tags: ["oidc-thumbprint-*"]
     paths: [ "oidc-thumbprint/**", ".github/workflows/oidc-thumbprint.yaml", ".github/workflows/build-and-push.yaml" ]
   pull_request:
     branches: [ "main" ]
