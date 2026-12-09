@@ -3,7 +3,7 @@ name: Docker Image CI - Transmission
 on:
   push:
     branches: [ "main" ]
-    tags: ["transmission-*"]
+    tags: ["transmission-*", "v-*"]
     paths: [ "transmission/**", ".github/workflows/transmission.yaml", ".github/workflows/build-and-push.yaml" ]
   pull_request:
     branches: [ "main" ]

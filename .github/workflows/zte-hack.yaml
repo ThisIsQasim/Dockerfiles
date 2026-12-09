@@ -3,7 +3,7 @@ name: Docker Image CI - zte-hack
 on:
   push:
     branches: [ "main" ]
-    tags: ["zte-hack-*"]
+    tags: ["zte-hack-*", "v-*"]
     paths: [ "zte-hack/**", ".github/workflows/zte-hack.yaml", ".github/workflows/build-and-push.yaml" ]
   pull_request:
     branches: [ "main" ]

@@ -3,7 +3,7 @@ name: Docker Image CI - logrotate
 on:
   push:
     branches: [ "main" ]
-    tags: ["logrotate-*"]
+    tags: ["logrotate-*", "v-*"]
     paths: [ "logrotate/**", ".github/workflows/logrotate.yaml", ".github/workflows/build-and-push.yaml" ]
   pull_request:
     branches: [ "main" ]

@@ -3,7 +3,7 @@ name: Docker Image CI - tabula-py
 on:
   push:
     branches: [ "main" ]
-    tags: ["tabula-py-*"]
+    tags: ["tabula-py-*", "v-*"]
     paths: [ "tabula-py/**", ".github/workflows/tabula-py.yaml", ".github/workflows/build-and-push.yaml" ]
   pull_request:
     branches: [ "main" ]
