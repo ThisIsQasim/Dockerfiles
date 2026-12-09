@@ -1,8 +1,10 @@
-import html, logging, os, re, requests, socket, time
+import html, logging, os, re, requests, socket, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from time import sleep
 
 INTERVAL_SECONDS = int(os.getenv("INTERVAL_SECONDS", "300"))
 RETRY_INTERVAL_SECONDS = int(os.getenv("RETRY_INTERVAL_SECONDS", "1"))
+HEAL_WEBHOOK_PORT = int(os.getenv("HEAL_WEBHOOK_PORT", "8081"))
 
 ROUTER_IP = os.environ["ROUTER_IP"]
 ROUTER_URL = os.getenv("ROUTER_URL", f"http://{ROUTER_IP}")
@@ -404,18 +406,56 @@ def ensure_extra_fwports():
             logging.info("Re-applied missing fwports rule for UDP %s", entry)
 
 
+# The telnet-based checks above all read runtime-only kernel state (iptables
+# rules, routes) that nothing but the CPE rebooting/crashing can wipe -- and
+# that always also drops the HTTP session, so there's no case where the
+# rules go stale without login()/check_wan() noticing too. So instead of
+# running the telnet checks on every cycle (each one opens several fresh
+# telnet sessions -- real overhead on a weak embedded device, for checks
+# that almost always find nothing to fix), they only run when something
+# signals they might be needed: this process just started, the HTTP side
+# just recovered from being unreachable, the native PPPoE WAN reappeared
+# (the carrier re-provisioning it), or landline pushes a notice here that
+# SIP or call audio actually broke.
+heal_requested = threading.Event()
+heal_requested.set()  # always heal once on startup
+
+
+class HealHandler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        if self.path == "/heal":
+            heal_requested.set()
+            self.send_response(204)
+        else:
+            self.send_response(404)
+        self.end_headers()
+
+    def log_message(self, format, *args):
+        pass  # the healing logs below are enough; skip the per-request access log
+
+
+def start_heal_server():
+    ThreadingHTTPServer(("0.0.0.0", HEAL_WEBHOOK_PORT), HealHandler).serve_forever()
+
+
 if __name__ == "__main__":
+    threading.Thread(target=start_heal_server, daemon=True).start()
     s = None
     while True:
         interval = INTERVAL_SECONDS
         try:
+            reconnecting = s is None
             if s is None:
                 s = login()
+                if reconnecting:
+                    heal_requested.set()
             if check_wan(s):
                 delete_wan(s)
+                heal_requested.set()
             else:
                 logging.debug("omci_ipv4_pppoe_1 WAN interface not found. Nothing to delete")
-            disable_sip_line(s)
+            if heal_requested.is_set():
+                disable_sip_line(s)
         except SessionLoggedOut:
             logging.info("Session logged out. Logging in again next iteration")
             s.close()
@@ -426,14 +466,12 @@ if __name__ == "__main__":
             s = None
             interval = RETRY_INTERVAL_SECONDS
 
-        try:
-            ensure_snat_and_routes()
-        except (socket.error, socket.timeout) as e:
-            logging.info("Telnet SNAT/route check failed: %s", e)
-
-        try:
-            ensure_extra_fwports()
-        except (socket.error, socket.timeout) as e:
-            logging.info("Telnet fwports check failed: %s", e)
+        if heal_requested.is_set():
+            try:
+                ensure_snat_and_routes()
+                ensure_extra_fwports()
+                heal_requested.clear()
+            except (socket.error, socket.timeout) as e:
+                logging.info("Telnet health check failed: %s", e)
 
         sleep(interval)
