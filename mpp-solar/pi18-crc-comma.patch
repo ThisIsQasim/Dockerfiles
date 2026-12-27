@@ -1,0 +1,13 @@
+--- a/mppsolar/protocols/pi18.py
++++ b/mppsolar/protocols/pi18.py
+@@ -651,8 +651,5 @@
+             # is a successful acknowledgement response
+             return ["ACK"]
+ 
+-        # Drop ^Dxxx from first response
+-        responses[0] = responses[0][5:]
+-        # Remove CRC of last response
+-        responses[-1] = responses[-1][:-3]
+-        return responses
++        # Remove header and CRC before splitting: a CRC byte can be a comma
++        return response[5:-3].split(b",")
